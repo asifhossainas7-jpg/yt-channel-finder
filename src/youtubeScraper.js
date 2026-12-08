@@ -730,7 +730,11 @@ async function fetchChannelAbout(channelId, signal) {
   }
 
   const initData = JSON.parse(initMatch[1]);
-  const aboutVm = findObjectByKey(initData, 'aboutChannelViewModel');
+  const aboutVm =
+    initData?.onResponseReceivedEndpoints?.[0]?.showEngagementPanelEndpoint?.engagementPanel
+      ?.engagementPanelSectionListRenderer?.content?.sectionListRenderer?.contents?.[0]
+      ?.itemSectionRenderer?.contents?.[0]?.aboutChannelRenderer?.metadata?.aboutChannelViewModel ||
+    findObjectByKey(initData?.onResponseReceivedEndpoints || initData, 'aboutChannelViewModel');
   if (!aboutVm || typeof aboutVm !== 'object') {
     return {};
   }
@@ -890,19 +894,28 @@ function formatRelativeTime(timestampMs) {
   return '1 month ago';
 }
 
-async function enrichChannel(candidate, signal) {
+async function enrichChannel(candidate, signal, minVideos2Months = 0) {
   const cached = channelDetailsCache.get(candidate.channelId);
   if (cached && Date.now() - cached.storedAt < CHANNEL_CACHE_TTL_MS) {
     return cached.value;
   }
 
-  const [about, rss] = await Promise.all([
-    fetchChannelAbout(candidate.channelId, signal),
-    fetchChannelRssVideos(candidate.channelId, signal)
-  ]);
+  // Fetch lightweight RSS first (~15KB) to skip inactive channels before downloading ~850KB /about HTML
+  const rss = await fetchChannelRssVideos(candidate.channelId, signal);
+  const recentVideos = rss.recentVideos || [];
+  if (minVideos2Months > 0 && recentVideos.length < minVideos2Months) {
+    return {
+      channelId: candidate.channelId,
+      name: candidate.name,
+      subscriberCount: candidate.subscriberCount,
+      videosLast2Months: recentVideos.length,
+      skippedBeforeAbout: true
+    };
+  }
+
+  const about = await fetchChannelAbout(candidate.channelId, signal);
 
   const description = about.description || candidate.snippetDescription || '';
-  const recentVideos = rss.recentVideos || [];
   const socialLinks = extractSocialLinks(about.aboutLinks, description);
   const emails = extractEmails([description, ...(rss.videoDescriptions || [])]);
   const emailSource = emails.length > 0 ? 'YouTube Bio' : null;
@@ -1178,7 +1191,7 @@ async function streamChannelSearch(options, callbacks, signal) {
 
           const batch = newCandidates.slice(i, i + ENRICH_CONCURRENCY);
           const settled = await Promise.allSettled(
-            batch.map((candidate) => enrichChannel(candidate, signal))
+            batch.map((candidate) => enrichChannel(candidate, signal, minVideos2Months))
           );
 
           const preMatched = [];
@@ -1192,6 +1205,9 @@ async function streamChannelSearch(options, callbacks, signal) {
 
             enrichedCount += 1;
             const channel = outcome.value;
+            if (channel.skippedBeforeAbout) {
+              continue;
+            }
 
             // Filter cheap metadata criteria BEFORE running slow website email fallbacks
             if (!passesSubscriberPreFilter(channel.subscriberCount, minSubs, maxSubs)) {
