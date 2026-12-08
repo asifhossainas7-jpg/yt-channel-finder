@@ -3,7 +3,7 @@ require('dotenv').config();
 const path = require('path');
 const express = require('express');
 const cors = require('cors');
-const { streamChannelSearch } = require('./src/youtubeScraper');
+const { streamChannelSearch, getExpandedQueries } = require('./src/youtubeScraper');
 
 const app = express();
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -19,12 +19,26 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/suggestions', async (req, res) => {
+  const query = typeof req.query.query === 'string' ? req.query.query.trim() : '';
+  if (!query) {
+    return res.status(400).json({ error: 'Query is required', queries: [] });
+  }
+  try {
+    const queries = await getExpandedQueries(query, req.query.country);
+    return res.json({ queries });
+  } catch {
+    return res.json({ queries: [query] });
+  }
+});
+
 app.get('/api/scrape/stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+  res.write(': connected\n\n');
 
   const abortController = new AbortController();
   let streamClosed = false;
@@ -34,7 +48,7 @@ app.get('/api/scrape/stream', async (req, res) => {
     if (!streamClosed && !res.writableEnded) {
       res.write(': keep-alive\n\n');
     }
-  }, 15000);
+  }, 10000);
 
   res.on('close', () => {
     clearInterval(heartbeat);
@@ -61,7 +75,8 @@ app.get('/api/scrape/stream', async (req, res) => {
         hasSocial: req.query.hasSocial === 'true',
         createdFrom: req.query.createdFrom,
         createdTo: req.query.createdTo,
-        searchMode: req.query.searchMode
+        searchMode: req.query.searchMode,
+        includeUnknownCountry: req.query.includeUnknownCountry === 'true'
       },
       {
         onStatus: (status) => sendEvent('status', status),

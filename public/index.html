@@ -52,6 +52,11 @@
               <option value="videos">Video Topic Search</option>
               <option value="both">Both (Combined)</option>
             </select>
+            <label class="checkbox-item" for="deepSearch" style="margin-top: 4px;">
+              <input id="deepSearch" name="deepSearch" type="checkbox" checked />
+              <span>Deep Search (Auto-Expand)</span>
+            </label>
+            <p class="field-hint">Expands beyond YouTube's ~200-result cap per query to scan 1,000+ channels.</p>
           </div>
 
           <div class="field-row">
@@ -105,6 +110,10 @@
               <option value="NZ">New Zealand (NZ)</option>
               <option value="IE">Ireland (IE)</option>
             </select>
+            <label class="checkbox-item" for="includeUnknownCountry" style="margin-top: 4px;">
+              <input id="includeUnknownCountry" name="includeUnknownCountry" type="checkbox" />
+              <span>Include unlisted country</span>
+            </label>
           </div>
 
           <div class="field">

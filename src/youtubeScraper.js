@@ -5,9 +5,9 @@ const USER_AGENT =
 const YOUTUBE_CONSENT_COOKIE = 'SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg';
 const CHANNEL_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const SIXTY_DAYS_MS = 60 * 24 * 60 * 60 * 1000;
-const ENRICH_CONCURRENCY = 3;
-const BATCH_DELAY_MS = 250;
-const PAGE_DELAY_MS = 150;
+const ENRICH_CONCURRENCY = 6;
+const BATCH_DELAY_MS = 80;
+const PAGE_DELAY_MS = 100;
 
 const channelDetailsCache = new Map();
 const xmlParser = new XMLParser({
@@ -148,9 +148,9 @@ function toRegionParam(selectedCountry) {
   return null;
 }
 
-function matchesCountry(channelCountry, selectedCountry) {
+function matchesCountry(channelCountry, selectedCountry, includeUnknownCountry = false) {
   if (!selectedCountry || selectedCountry === 'ALL') return true;
-  if (!channelCountry || typeof channelCountry !== 'string') return false;
+  if (!channelCountry || typeof channelCountry !== 'string') return Boolean(includeUnknownCountry);
 
   const actual = channelCountry.trim().toLowerCase();
   const target = selectedCountry.trim().toUpperCase();
@@ -309,6 +309,8 @@ function extractEmails(texts) {
   const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
   const blockedExt = /\.(png|jpe?g|gif|webp|svg|bmp|ico|css|js|woff2?|ttf|eot)$/i;
   const blockedDomains = /^(example\.com|domain\.com|yourdomain\.com|email\.com|sentry\.io|wixpress\.com|wix\.com|squarespace\.com|wordpress\.com|linktr\.ee|beacons\.ai|stan\.store|w3\.org)$/i;
+  const blockedLocals = /^(noreply|no-reply|donotreply|do-not-reply|example|yourname|name|email)$/i;
+  const blockedExact = /^test@(test|gmail|mail)\./i;
   const seen = new Set();
   const emails = [];
 
@@ -318,7 +320,9 @@ function extractEmails(texts) {
     for (const raw of matches) {
       const cleaned = raw.replace(/\.+$/, '');
       if (!cleaned || blockedExt.test(cleaned)) continue;
-      const domainPart = cleaned.split('@')[1] || '';
+      if (blockedExact.test(cleaned)) continue;
+      const [localPart = '', domainPart = ''] = cleaned.split('@');
+      if (blockedLocals.test(localPart)) continue;
       if (blockedDomains.test(domainPart) || /wixpress\.com$/i.test(domainPart)) continue;
       const lower = cleaned.toLowerCase();
       if (seen.has(lower)) continue;
@@ -900,19 +904,8 @@ async function enrichChannel(candidate, signal) {
   const description = about.description || candidate.snippetDescription || '';
   const recentVideos = rss.recentVideos || [];
   const socialLinks = extractSocialLinks(about.aboutLinks, description);
-  let emails = extractEmails([description, ...(rss.videoDescriptions || [])]);
-  let emailSource = emails.length > 0 ? 'YouTube Bio' : null;
-
-  if (emails.length === 0) {
-    const websiteUrls = socialLinks.filter((s) => s.platform === 'Website').map((s) => s.url);
-    if (websiteUrls.length > 0) {
-      const siteEmails = await fetchWebsiteEmails(websiteUrls, signal);
-      if (siteEmails.length > 0) {
-        emails = siteEmails;
-        emailSource = 'Website';
-      }
-    }
-  }
+  const emails = extractEmails([description, ...(rss.videoDescriptions || [])]);
+  const emailSource = emails.length > 0 ? 'YouTube Bio' : null;
 
   const enriched = {
     channelId: candidate.channelId,
@@ -936,6 +929,7 @@ async function enrichChannel(candidate, signal) {
     joinedDate: about.joinedDate || null,
     emails,
     emailSource,
+    websiteChecked: false,
     socialLinks,
     videosLast2Months: recentVideos.length,
     recentVideos: recentVideos.slice(0, 5),
@@ -948,6 +942,97 @@ async function enrichChannel(candidate, signal) {
   });
 
   return enriched;
+}
+
+async function ensureWebsiteEmails(channel, signal) {
+  if (channel.emails.length > 0 || channel.websiteChecked) {
+    return channel;
+  }
+  const websiteUrls = (channel.socialLinks || [])
+    .filter((s) => s.platform === 'Website')
+    .map((s) => s.url);
+
+  channel.websiteChecked = true;
+  if (websiteUrls.length > 0) {
+    const siteEmails = await fetchWebsiteEmails(websiteUrls, signal);
+    if (siteEmails.length > 0) {
+      channel.emails = siteEmails;
+      channel.emailSource = 'Website';
+    }
+  }
+
+  channelDetailsCache.set(channel.channelId, {
+    storedAt: Date.now(),
+    value: channel
+  });
+
+  return channel;
+}
+
+async function getExpandedQueries(baseQuery, country) {
+  const clean = typeof baseQuery === 'string' ? baseQuery.trim() : '';
+  if (!clean) return [];
+
+  const region = toRegionParam(country) || 'US';
+  const prefixes = [clean, `${clean} c`, `${clean} m`, `${clean} t`, `${clean} w`, `${clean} p`];
+
+  const suggestResults = await Promise.allSettled(
+    prefixes.map(async (q) => {
+      const url = `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=en&gl=${encodeURIComponent(
+        region
+      )}&q=${encodeURIComponent(q)}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data?.[1]) ? data[1] : [];
+    })
+  );
+
+  const suffixes = [
+    `${clean} coach`,
+    `${clean} tips`,
+    `${clean} channel`,
+    `${clean} training`,
+    `${clean} podcast`,
+    `${clean} tutorial`,
+    `${clean} vlog`,
+    `${clean} guide`,
+    `${clean} 2026`
+  ];
+  if (region === 'US') {
+    suffixes.unshift(`${clean} usa`);
+  }
+
+  const seen = new Set();
+  const queries = [];
+  const addQuery = (q) => {
+    if (!q || typeof q !== 'string') return;
+    const trimmed = q.trim().replace(/\s+/g, ' ');
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    queries.push(trimmed);
+  };
+
+  addQuery(clean);
+  for (const s of suffixes) {
+    addQuery(s);
+  }
+  for (const outcome of suggestResults) {
+    if (outcome.status === 'fulfilled') {
+      for (const item of outcome.value) {
+        if (!/pacer test|push up test|curl up test/i.test(item)) {
+          addQuery(item);
+        }
+      }
+    }
+  }
+
+  return queries.slice(0, 20);
 }
 
 function passesSubscriberPreFilter(subscriberCount, minSubs, maxSubs) {
@@ -987,6 +1072,7 @@ async function streamChannelSearch(options, callbacks, signal) {
   const hasSocial = Boolean(options.hasSocial);
   const createdFrom = normalizeDateInput(options.createdFrom);
   const createdTo = normalizeDateInput(options.createdTo);
+  const includeUnknownCountry = Boolean(options.includeUnknownCountry);
   const searchMode = ['channels', 'videos', 'both'].includes(options.searchMode)
     ? options.searchMode
     : 'channels';
@@ -1095,6 +1181,7 @@ async function streamChannelSearch(options, callbacks, signal) {
             batch.map((candidate) => enrichChannel(candidate, signal))
           );
 
+          const preMatched = [];
           for (const outcome of settled) {
             if (outcome.status !== 'fulfilled') {
               if (outcome.reason?.name === 'AbortError') {
@@ -1106,17 +1193,14 @@ async function streamChannelSearch(options, callbacks, signal) {
             enrichedCount += 1;
             const channel = outcome.value;
 
-            // Re-verify subscriber bounds using enriched count, then filter country, uploads, contact & created date
+            // Filter cheap metadata criteria BEFORE running slow website email fallbacks
             if (!passesSubscriberPreFilter(channel.subscriberCount, minSubs, maxSubs)) {
               continue;
             }
-            if (!matchesCountry(channel.country, country)) {
+            if (!matchesCountry(channel.country, country, includeUnknownCountry)) {
               continue;
             }
             if (channel.videosLast2Months < minVideos2Months) {
-              continue;
-            }
-            if (hasEmail && (!channel.emails || channel.emails.length === 0)) {
               continue;
             }
             if (hasSocial && (!channel.socialLinks || channel.socialLinks.length === 0)) {
@@ -1125,9 +1209,25 @@ async function streamChannelSearch(options, callbacks, signal) {
             if (!matchesCreatedDateRange(channel.joinedDate, createdFrom, createdTo)) {
               continue;
             }
+            preMatched.push(channel);
+          }
 
-            matchesFound += 1;
-            onChannel(channel);
+          // Run website email fallback ONLY on channels that passed all other filters
+          if (preMatched.length > 0 && !signal?.aborted) {
+            await Promise.allSettled(
+              preMatched.map((ch) => ensureWebsiteEmails(ch, signal))
+            );
+            for (const channel of preMatched) {
+              if (signal?.aborted) {
+                stopped = true;
+                break;
+              }
+              if (hasEmail && (!channel.emails || channel.emails.length === 0)) {
+                continue;
+              }
+              matchesFound += 1;
+              onChannel(channel);
+            }
           }
 
           emitProgress();
@@ -1169,6 +1269,7 @@ async function streamChannelSearch(options, callbacks, signal) {
 
 module.exports = {
   streamChannelSearch,
+  getExpandedQueries,
   cleanExternalUrl,
   detectPlatform,
   extractSocialLinks,

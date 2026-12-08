@@ -1,9 +1,11 @@
 const form = document.getElementById('filter-form');
 const queryInput = document.getElementById('query');
 const searchModeSelect = document.getElementById('searchMode');
+const deepSearchCheckbox = document.getElementById('deepSearch');
 const minSubsInput = document.getElementById('minSubs');
 const maxSubsInput = document.getElementById('maxSubs');
 const countrySelect = document.getElementById('country');
+const includeUnknownCountryCheckbox = document.getElementById('includeUnknownCountry');
 const minVideosInput = document.getElementById('minVideos2Months');
 const minVideosBadge = document.getElementById('minVideosBadge');
 const createdPresetSelect = document.getElementById('createdPreset');
@@ -93,10 +95,22 @@ const COUNTRY_ALIASES_CLIENT = {
 };
 
 let currentChannels = [];
+let seenChannelIds = new Set();
 let expandedChannelIds = new Set();
 let activeEventSource = null;
+let searchRunToken = 0;
+let renderTimer = null;
 let lastQuery = '';
-let lastStatus = { page: 0, channelsChecked: 0, preFilteredOut: 0, enrichedCount: 0, matchesFound: 0 };
+let lastStatus = {
+  page: 0,
+  channelsChecked: 0,
+  preFilteredOut: 0,
+  enrichedCount: 0,
+  matchesFound: 0,
+  queryIndex: 0,
+  totalQueries: 1,
+  activeQuery: ''
+};
 let lastFilters = null;
 
 function loadExportedIds() {
@@ -193,6 +207,7 @@ function clearAllActiveFilters() {
   minSubsInput.value = '';
   maxSubsInput.value = '';
   countrySelect.value = 'ALL';
+  includeUnknownCountryCheckbox.checked = false;
   minVideosInput.value = '0';
   updateMinVideosBadge();
   createdPresetSelect.value = 'any';
@@ -250,9 +265,10 @@ function getActiveFilterChips() {
   if (countrySelect.value && countrySelect.value !== 'ALL') {
     chips.push({
       key: 'country',
-      label: `Country: ${countrySelect.value}`,
+      label: `Country: ${countrySelect.value}${includeUnknownCountryCheckbox.checked ? ' (+Unlisted)' : ''}`,
       clear: () => {
         countrySelect.value = 'ALL';
+        includeUnknownCountryCheckbox.checked = false;
       }
     });
   }
@@ -406,6 +422,7 @@ minVideosInput.addEventListener('input', () => {
 minSubsInput.addEventListener('change', applyClientFiltersAndChips);
 maxSubsInput.addEventListener('change', applyClientFiltersAndChips);
 countrySelect.addEventListener('change', applyClientFiltersAndChips);
+includeUnknownCountryCheckbox.addEventListener('change', applyClientFiltersAndChips);
 
 createdPresetSelect.addEventListener('change', () => {
   syncCreatedControls('sidebar');
@@ -480,6 +497,8 @@ resetBtn.addEventListener('click', () => {
   }
   form.reset();
   searchModeSelect.value = 'channels';
+  deepSearchCheckbox.checked = true;
+  includeUnknownCountryCheckbox.checked = false;
   minVideosInput.value = '1';
   updateMinVideosBadge();
   createdPresetSelect.value = 'any';
@@ -545,9 +564,11 @@ form.addEventListener('submit', (event) => {
   lastFilters = {
     query,
     searchMode: searchModeSelect.value || 'channels',
+    deepSearch: deepSearchCheckbox.checked,
     minSubs: minSubs === '' ? null : Number(minSubs),
     maxSubs: maxSubs === '' ? null : Number(maxSubs),
     country: countrySelect.value,
+    includeUnknownCountry: includeUnknownCountryCheckbox.checked,
     minVideos2Months: Number(minVideosInput.value),
     hasEmail: hasEmailCheckbox.checked,
     hasSocial: hasSocialCheckbox.checked,
@@ -556,72 +577,224 @@ form.addEventListener('submit', (event) => {
   };
 
   currentChannels = [];
+  seenChannelIds.clear();
   expandedChannelIds.clear();
   resultsList.innerHTML = '';
-  lastStatus = { page: 0, channelsChecked: 0, preFilteredOut: 0, enrichedCount: 0, matchesFound: 0 };
+  lastStatus = {
+    page: 0,
+    channelsChecked: 0,
+    preFilteredOut: 0,
+    enrichedCount: 0,
+    matchesFound: 0,
+    queryIndex: 0,
+    totalQueries: 1,
+    activeQuery: query
+  };
 
   renderFilterChips();
   startStreamingSearch(lastFilters);
 });
 
-function startStreamingSearch(filters) {
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    if (currentChannels.length > 0) {
+      renderSortedChannels();
+    }
+  }, 120);
+}
+
+async function fetchSubQueries(filters) {
+  if (!filters.deepSearch) return [filters.query];
+  try {
+    const params = new URLSearchParams({
+      query: filters.query,
+      country: filters.country || 'ALL'
+    });
+    const res = await fetch(`/api/suggestions?${params.toString()}`);
+    if (!res.ok) return [filters.query];
+    const data = await res.json();
+    if (Array.isArray(data.queries) && data.queries.length > 0) {
+      return data.queries;
+    }
+  } catch {
+    // Fallback to primary query if suggestions fail
+  }
+  return [filters.query];
+}
+
+function runSingleQueryStream(subQuery, queryIndex, totalQueries, filters, cumulative, runToken) {
+  return new Promise((resolve) => {
+    if (runToken !== searchRunToken) {
+      return resolve({ aborted: true, error: null });
+    }
+
+    const params = new URLSearchParams();
+    params.set('query', subQuery);
+    params.set('searchMode', filters.searchMode || 'channels');
+    if (filters.minSubs !== null) params.set('minSubs', String(filters.minSubs));
+    if (filters.maxSubs !== null) params.set('maxSubs', String(filters.maxSubs));
+    params.set('country', filters.country || 'ALL');
+    if (filters.includeUnknownCountry) params.set('includeUnknownCountry', 'true');
+    params.set('minVideos2Months', String(filters.minVideos2Months ?? 1));
+    if (filters.hasEmail) params.set('hasEmail', 'true');
+    if (filters.hasSocial) params.set('hasSocial', 'true');
+    if (filters.createdFrom) params.set('createdFrom', filters.createdFrom);
+    if (filters.createdTo) params.set('createdTo', filters.createdTo);
+
+    const es = new EventSource(`/api/scrape/stream?${params.toString()}`);
+    activeEventSource = es;
+
+    let currentSummary = { page: 0, channelsChecked: 0, preFilteredOut: 0, enrichedCount: 0 };
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (activeEventSource === es) {
+        es.close();
+        activeEventSource = null;
+      }
+      cumulative.page += currentSummary.page || 0;
+      cumulative.channelsChecked += currentSummary.channelsChecked || 0;
+      cumulative.preFilteredOut += currentSummary.preFilteredOut || 0;
+      cumulative.enrichedCount += currentSummary.enrichedCount || 0;
+      resolve(result);
+    };
+
+    es.addEventListener('status', (e) => {
+      if (runToken !== searchRunToken) return finish({ aborted: true, error: null });
+      currentSummary = JSON.parse(e.data);
+      lastStatus = {
+        page: cumulative.page + (currentSummary.page || 0),
+        channelsChecked: cumulative.channelsChecked + (currentSummary.channelsChecked || 0),
+        preFilteredOut: cumulative.preFilteredOut + (currentSummary.preFilteredOut || 0),
+        enrichedCount: cumulative.enrichedCount + (currentSummary.enrichedCount || 0),
+        matchesFound: currentChannels.length,
+        queryIndex,
+        totalQueries,
+        activeQuery: subQuery
+      };
+      updateLiveStatus(lastStatus);
+    });
+
+    es.addEventListener('channel', (e) => {
+      if (runToken !== searchRunToken) return finish({ aborted: true, error: null });
+      const channel = JSON.parse(e.data);
+      if (channel.channelId && seenChannelIds.has(channel.channelId)) {
+        return;
+      }
+      if (channel.channelId) {
+        seenChannelIds.add(channel.channelId);
+      }
+      currentChannels.push(channel);
+      lastStatus.matchesFound = currentChannels.length;
+      updateLiveStatus(lastStatus);
+      scheduleRender();
+    });
+
+    es.addEventListener('done', (e) => {
+      currentSummary = JSON.parse(e.data);
+      lastStatus = {
+        page: cumulative.page + (currentSummary.page || 0),
+        channelsChecked: cumulative.channelsChecked + (currentSummary.channelsChecked || 0),
+        preFilteredOut: cumulative.preFilteredOut + (currentSummary.preFilteredOut || 0),
+        enrichedCount: cumulative.enrichedCount + (currentSummary.enrichedCount || 0),
+        matchesFound: currentChannels.length,
+        queryIndex,
+        totalQueries,
+        activeQuery: subQuery
+      };
+      finish({ aborted: Boolean(currentSummary.stopped), error: null });
+    });
+
+    es.addEventListener('scrape_error', (e) => {
+      const payload = JSON.parse(e.data);
+      finish({ aborted: false, error: payload.message || 'YouTube scrape error' });
+    });
+
+    es.onerror = () => {
+      if (runToken !== searchRunToken) {
+        return finish({ aborted: true, error: null });
+      }
+      finish({ aborted: false, error: 'Stream interrupted by proxy or network' });
+    };
+  });
+}
+
+async function startStreamingSearch(filters) {
+  const runToken = ++searchRunToken;
   setScanningUI(true);
 
-  const params = new URLSearchParams();
-  params.set('query', filters.query);
-  params.set('searchMode', filters.searchMode || 'channels');
-  if (filters.minSubs !== null) params.set('minSubs', String(filters.minSubs));
-  if (filters.maxSubs !== null) params.set('maxSubs', String(filters.maxSubs));
-  params.set('country', filters.country || 'ALL');
-  params.set('minVideos2Months', String(filters.minVideos2Months ?? 1));
-  if (filters.hasEmail) params.set('hasEmail', 'true');
-  if (filters.hasSocial) params.set('hasSocial', 'true');
-  if (filters.createdFrom) params.set('createdFrom', filters.createdFrom);
-  if (filters.createdTo) params.set('createdTo', filters.createdTo);
+  const queries = await fetchSubQueries(filters);
+  if (runToken !== searchRunToken) return;
 
-  const es = new EventSource(`/api/scrape/stream?${params.toString()}`);
-  activeEventSource = es;
+  const cumulative = { page: 0, channelsChecked: 0, preFilteredOut: 0, enrichedCount: 0 };
+  let hadError = null;
+  let completedQueries = 0;
 
-  es.addEventListener('status', (e) => {
-    const status = JSON.parse(e.data);
-    lastStatus = status;
-    updateLiveStatus(status);
-  });
+  for (let i = 0; i < queries.length; i++) {
+    if (runToken !== searchRunToken) break;
+    const subQuery = queries[i];
+    lastStatus = {
+      ...lastStatus,
+      queryIndex: i + 1,
+      totalQueries: queries.length,
+      activeQuery: subQuery
+    };
+    updateLiveStatus(lastStatus);
 
-  es.addEventListener('channel', (e) => {
-    const channel = JSON.parse(e.data);
-    currentChannels.push(channel);
-    renderSortedChannels();
-  });
+    const outcome = await runSingleQueryStream(
+      subQuery,
+      i + 1,
+      queries.length,
+      filters,
+      cumulative,
+      runToken
+    );
 
-  es.addEventListener('done', (e) => {
-    const summary = JSON.parse(e.data);
-    lastStatus = summary;
-    cleanupEventSource();
-    finalizeSearch(summary.stopped ? 'Stopped' : 'Complete');
-  });
-
-  es.addEventListener('scrape_error', (e) => {
-    const payload = JSON.parse(e.data);
-    cleanupEventSource();
-    finalizeSearch('Error');
-    showAlert(payload.message || 'An error occurred while scraping YouTube.');
-  });
-
-  es.onerror = () => {
-    if (activeEventSource !== es) return;
-    cleanupEventSource();
-    finalizeSearch('Disconnected');
-    if (currentChannels.length === 0) {
-      showAlert('Connection to the scraper stream closed unexpectedly. Please try again.');
-    } else {
-      showAlert('Stream interrupted; showing matches collected so far.', 'warning');
+    if (runToken !== searchRunToken || outcome.aborted) {
+      break;
     }
-  };
+
+    if (outcome.error) {
+      hadError = outcome.error;
+      // Continue remaining sub-queries instead of dropping the whole deep search
+      continue;
+    }
+    completedQueries += 1;
+  }
+
+  if (runToken !== searchRunToken) return;
+
+  if (renderTimer) {
+    clearTimeout(renderTimer);
+    renderTimer = null;
+  }
+
+  if (hadError && completedQueries === 0 && currentChannels.length === 0) {
+    finalizeSearch('Error');
+    showAlert(hadError);
+    return;
+  }
+
+  if (hadError && currentChannels.length > 0 && completedQueries < queries.length) {
+    showAlert(
+      `Completed ${completedQueries}/${queries.length} sub-queries (${hadError}); showing all ${currentChannels.length} matches collected.`,
+      'warning'
+    );
+  }
+
+  finalizeSearch('Complete');
 }
 
 function stopActiveSearch(silent = false) {
-  if (!activeEventSource) return;
+  searchRunToken += 1;
+  if (renderTimer) {
+    clearTimeout(renderTimer);
+    renderTimer = null;
+  }
   cleanupEventSource();
   if (!silent) {
     finalizeSearch('Stopped');
@@ -654,8 +827,12 @@ function setScanningUI(isScanning) {
 }
 
 function updateLiveStatus(s) {
-  const text = `Scanning page ${s.page || 1} • ${s.channelsChecked || 0} channels checked • ${
-    s.matchesFound || currentChannels.length
+  const queryPrefix =
+    (s.totalQueries || 1) > 1
+      ? `Query ${s.queryIndex || 1}/${s.totalQueries} ("${s.activeQuery || ''}") • `
+      : '';
+  const text = `${queryPrefix}Page ${s.page || 1} • ${s.channelsChecked || 0} channels checked • ${
+    s.matchesFound ?? currentChannels.length
   } matches found`;
   liveStatusText.textContent = text;
   if (currentChannels.length === 0) {
@@ -810,9 +987,9 @@ function renderQuickFixActions() {
   noResultsActions.hidden = false;
 }
 
-function matchesCountryClient(channelCountry, selectedCountry) {
+function matchesCountryClient(channelCountry, selectedCountry, includeUnknown = false) {
   if (!selectedCountry || selectedCountry === 'ALL') return true;
-  if (!channelCountry || typeof channelCountry !== 'string') return false;
+  if (!channelCountry || typeof channelCountry !== 'string') return Boolean(includeUnknown);
   const actual = channelCountry.trim().toLowerCase();
   const target = selectedCountry.trim().toUpperCase();
   const aliases = COUNTRY_ALIASES_CLIENT[target];
@@ -823,6 +1000,7 @@ function getFilteredChannels() {
   const minSubs = minSubsInput.value.trim() === '' ? null : Number(minSubsInput.value);
   const maxSubs = maxSubsInput.value.trim() === '' ? null : Number(maxSubsInput.value);
   const country = countrySelect.value;
+  const includeUnknownCountry = includeUnknownCountryCheckbox.checked;
   const minVideos = Number(minVideosInput.value);
   const createdRange = getActiveCreatedRange();
   const needEmail = hasEmailCheckbox.checked;
@@ -841,7 +1019,7 @@ function getFilteredChannels() {
     if (maxSubs !== null && (ch.subscriberCount === null || ch.subscriberCount > maxSubs)) {
       return false;
     }
-    if (!matchesCountryClient(ch.country, country)) {
+    if (!matchesCountryClient(ch.country, country, includeUnknownCountry)) {
       return false;
     }
     if (minVideos > 0 && (ch.videosLast2Months || 0) < minVideos) {
